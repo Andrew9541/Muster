@@ -2,7 +2,7 @@
 
 Instructions for AI coding tools working in this repo. Read this file and `docs/SPEC.md` before doing anything else. If the two ever disagree, stop and ask.
 
-**Current milestone:** 1 (Foundations). Update this line as the project moves forward. Work only on the current milestone.
+**Current milestone:** 2 (Foundations). Update this line as the project moves forward. Work only on the current milestone.
 
 ## What this project is
 
