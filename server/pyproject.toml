@@ -8,6 +8,7 @@ dependencies = [
     "pydantic",
     "sqlalchemy",
     "alembic",
+    "pydantic-settings>=2.16.4",
 ]
 
 [dependency-groups]

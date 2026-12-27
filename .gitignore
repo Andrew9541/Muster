@@ -25,7 +25,8 @@ test-results/
 .env.*
 !.env.example
 
-# Local SQLite databases (including WAL mode sidecar files)
+# Local data directory and SQLite databases (including WAL mode sidecar files)
+data/
 *.db
 *.db-wal
 *.db-shm
