@@ -2,6 +2,7 @@
 
 from app.db.base import Base, UTCDateTime, utc_now
 from app.db.models import (
+    AdminSession,
     AgentCredential,
     AuditLog,
     Device,
@@ -18,6 +19,7 @@ from app.db.session import (
 )
 
 __all__ = [
+    "AdminSession",
     "AgentCredential",
     "AuditLog",
     "Base",

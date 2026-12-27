@@ -9,10 +9,12 @@ dependencies = [
     "sqlalchemy",
     "alembic",
     "pydantic-settings>=2.16.4",
+    "argon2-cffi>=25.1.0",
 ]
 
 [dependency-groups]
 dev = [
+    "httpx>=0.29.0",
     "pytest",
     "ruff",
 ]

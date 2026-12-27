@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError, StatementError
 
 from app.core.config import Settings
 from app.db import (
+    AdminSession,
     AgentCredential,
     AuditLog,
     Device,
@@ -33,6 +34,7 @@ EXPECTED_TABLES = {
     "enrollment_codes",
     "metrics",
     "users",
+    "admin_sessions",
     "audit_log",
 }
 
@@ -124,6 +126,21 @@ def test_migration_upgrade_downgrade_round_trip(db_url: str) -> None:
 
         code_cols = {col["name"] for col in inspector.get_columns("enrollment_codes")}
         assert "used_by_device_id" in code_cols
+
+        session_indexes = {idx["name"] for idx in inspector.get_indexes("admin_sessions")}
+        assert {"ix_admin_sessions_user_id", "ix_admin_sessions_expires_at"} <= session_indexes
+
+        session_cols = {col["name"] for col in inspector.get_columns("admin_sessions")}
+        assert {
+            "id",
+            "user_id",
+            "token_hash",
+            "csrf_token",
+            "created_at",
+            "last_seen_at",
+            "expires_at",
+            "revoked_at",
+        } <= session_cols
     finally:
         engine.dispose()
 
@@ -363,3 +380,76 @@ def test_enrollment_code_constraints_and_device_deletion_behavior(
         logs = session.scalars(select(AuditLog)).all()
         assert len(logs) == 1
         assert logs[0].target == str(device_id)
+
+
+def test_admin_session_constraints_and_user_cascade(migrated_engine: Engine) -> None:
+    """admin_sessions enforces unique token_hash, UTC timestamps, and FK cascade on user delete."""
+    session_factory = create_session_factory(migrated_engine)
+
+    with session_factory() as session:
+        session.add(User(id=1, username="admin", password_hash="argon2-placeholder"))
+        session.commit()
+
+    # Orphan user_id fails foreign key check.
+    with session_factory() as session:
+        session.add(
+            AdminSession(
+                user_id=99,
+                token_hash="a" * 64,
+                csrf_token="csrf-1",
+                expires_at=utc_now() + timedelta(hours=12),
+            )
+        )
+        with pytest.raises(IntegrityError):
+            session.commit()
+        session.rollback()
+
+    # Naive expires_at is rejected by UTCDateTime.
+    with session_factory() as session:
+        session.add(
+            AdminSession(
+                user_id=1,
+                token_hash="b" * 64,
+                csrf_token="csrf-2",
+                expires_at=datetime(2026, 12, 27, 12, 0, 0),
+            )
+        )
+        with pytest.raises(StatementError, match="Naive datetimes are not allowed"):
+            session.commit()
+        session.rollback()
+
+    # Valid session persists raw csrf_token and UTC-aware timestamps.
+    expires = utc_now() + timedelta(hours=12)
+    with session_factory() as session:
+        admin_session = AdminSession(
+            user_id=1,
+            token_hash="c" * 64,
+            csrf_token="raw-csrf-token",
+            expires_at=expires,
+        )
+        session.add(admin_session)
+        session.commit()
+
+    # Duplicate token_hash is rejected.
+    with session_factory() as session:
+        session.add(
+            AdminSession(
+                user_id=1,
+                token_hash="c" * 64,
+                csrf_token="other-csrf-token",
+                expires_at=expires,
+            )
+        )
+        with pytest.raises(IntegrityError):
+            session.commit()
+        session.rollback()
+
+    # Deleting the admin user cascades to admin_sessions.
+    with session_factory() as session:
+        user = session.get(User, 1)
+        assert user is not None
+        session.delete(user)
+        session.commit()
+
+    with session_factory() as session:
+        assert session.scalars(select(AdminSession)).all() == []

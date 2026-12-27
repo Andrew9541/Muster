@@ -174,6 +174,39 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
     last_login_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
+    sessions: Mapped[list["AdminSession"]] = relationship(
+        back_populates="user",
+        passive_deletes=True,
+    )
+
+
+class AdminSession(Base):
+    """Revocable server-side session for the admin dashboard."""
+
+    __tablename__ = "admin_sessions"
+    __table_args__ = (
+        Index("ix_admin_sessions_user_id", "user_id"),
+        Index("ix_admin_sessions_expires_at", "expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        Integer,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    # SHA-256 hash of the opaque cookie token so a leaked DB file cannot hijack live sessions.
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    # Intentionally stored raw (unlike session/agent tokens) because it is only useful when paired
+    # with a valid session cookie, and GET /api/auth/me returns it so the dashboard can resume.
+    csrf_token: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
+    last_seen_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False, default=utc_now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
+
+    user: Mapped[User] = relationship(back_populates="sessions")
+
 
 class AuditLog(Base):
     """Append-only record of security-sensitive actions.
