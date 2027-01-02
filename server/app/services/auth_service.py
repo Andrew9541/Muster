@@ -25,6 +25,8 @@ from app.core.security import (
 )
 from app.db import AdminSession, User, repositories, utc_now
 
+SESSION_TOUCH_INTERVAL = timedelta(seconds=60)
+
 
 class AuthError(Exception):
     """Base error for authentication and admin-setup operations."""
@@ -47,18 +49,23 @@ class AdminAlreadyExistsError(AuthError):
     """Raised when create-admin is invoked after the single admin account already exists."""
 
 
+class AdminNotFoundError(AuthError):
+    """Raised when an operation requires an admin account that has not been created yet."""
+
+
 class InvalidPasswordError(AuthError):
     """Raised when a new admin password violates length constraints."""
 
 
 @dataclass(frozen=True)
 class RateLimitDecision:
-    """Outcome of checking the login rate limiter before hashing a password."""
+    """Outcome of checking (and atomically reserving) a login rate-limit slot."""
 
     allowed: bool
     retry_after_seconds: int = 0
     scope: str | None = None
     should_audit: bool = False
+    reserved_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -137,8 +144,24 @@ class LoginRateLimiter:
         remaining = (oldest_timestamp + window_seconds) - now
         return max(1, math.ceil(remaining))
 
+    def _refund_global(self, reserved_at: float | None) -> None:
+        if reserved_at is None:
+            return
+        # Search from the newest end so concurrent failures from other IPs stay intact.
+        for index in range(len(self._global_failures) - 1, -1, -1):
+            if self._global_failures[index] == reserved_at:
+                del self._global_failures[index]
+                break
+        if len(self._global_failures) < self._global_max_attempts:
+            self._global_audit_emitted = False
+
     def check(self, client_ip: str) -> RateLimitDecision:
-        """Check whether a login attempt from client_ip is allowed before hashing."""
+        """Atomically check rate limits and reserve a slot while holding the lock.
+
+        Reserving before password hashing prevents concurrent requests from all passing
+        the check simultaneously. Call record_success() with decision.reserved_at to
+        refund a slot after valid credentials are verified.
+        """
         with self._lock:
             now = self._clock()
             self._prune_global(now)
@@ -169,27 +192,19 @@ class LoginRateLimiter:
                     should_audit=should_audit,
                 )
 
-            return RateLimitDecision(allowed=True)
-
-    def record_failure(self, client_ip: str) -> None:
-        """Record a failed login attempt for both the per-IP and global sliding windows."""
-        with self._lock:
-            now = self._clock()
-            self._prune_global(now)
             self._prune_stale_ips(now)
             self._global_failures.append(now)
+            if ip_bucket is None:
+                ip_bucket = deque()
+                self._ip_failures[client_ip] = ip_bucket
+            ip_bucket.append(now)
 
-            bucket = self._ip_failures.get(client_ip)
-            if bucket is None:
-                bucket = deque()
-                self._ip_failures[client_ip] = bucket
-            else:
-                self._prune_deque(bucket, now - self._window_seconds)
-            bucket.append(now)
+            return RateLimitDecision(allowed=True, reserved_at=now)
 
-    def record_success(self, client_ip: str) -> None:
-        """Clear the per-IP failure bucket after a valid login (keeps global counter intact)."""
+    def record_success(self, client_ip: str, *, reserved_at: float | None = None) -> None:
+        """Refund this login's global reservation and clear the per-IP failure bucket."""
         with self._lock:
+            self._refund_global(reserved_at)
             self._ip_failures.pop(client_ip, None)
             self._ip_audit_emitted.discard(client_ip)
 
@@ -238,15 +253,48 @@ def create_admin_account(
     return user
 
 
+def reset_admin_password(
+    db: Session,
+    *,
+    password: str,
+    now: datetime | None = None,
+) -> User:
+    """Replace the single admin password hash, revoke all active sessions, and audit."""
+    if len(password) < MIN_PASSWORD_LENGTH or len(password) > MAX_PASSWORD_LENGTH:
+        raise InvalidPasswordError(
+            f"Password must be between {MIN_PASSWORD_LENGTH} and {MAX_PASSWORD_LENGTH} characters."
+        )
+    user = repositories.get_user_by_id(db, 1)
+    if user is None:
+        raise AdminNotFoundError("Admin account does not exist; run create-admin first.")
+
+    current_time = now or utc_now()
+    password_hash = hash_password(password)
+    repositories.update_user_password(db, user, password_hash=password_hash)
+    revoked_count = repositories.revoke_all_user_sessions(
+        db,
+        user_id=user.id,
+        revoked_at=current_time,
+    )
+    repositories.create_audit_log_entry(
+        db,
+        timestamp=current_time,
+        actor="cli",
+        action="auth.admin.password_reset",
+        target=str(user.id),
+        details={"revoked_sessions": revoked_count},
+    )
+    db.commit()
+    return user
+
+
 def _record_failed_login(
     db: Session,
     *,
-    rate_limiter: LoginRateLimiter,
     client_ip: str,
     timestamp: datetime,
 ) -> None:
-    """Record a failed attempt and audit without persisting the submitted username or password."""
-    rate_limiter.record_failure(client_ip)
+    """Audit a failed attempt and commit before raising, without storing submitted credentials."""
     repositories.create_audit_log_entry(
         db,
         timestamp=timestamp,
@@ -298,7 +346,6 @@ def authenticate_admin(
         verify_dummy_password(password)
         _record_failed_login(
             db,
-            rate_limiter=rate_limiter,
             client_ip=client_ip,
             timestamp=current_time,
         )
@@ -307,13 +354,12 @@ def authenticate_admin(
     if not verify_password(user.password_hash, password):
         _record_failed_login(
             db,
-            rate_limiter=rate_limiter,
             client_ip=client_ip,
             timestamp=current_time,
         )
         raise InvalidCredentialsError("Invalid credentials")
 
-    rate_limiter.record_success(client_ip)
+    rate_limiter.record_success(client_ip, reserved_at=decision.reserved_at)
     new_password_hash = hash_password(password) if needs_rehash(user.password_hash) else None
     repositories.delete_expired_sessions(db, now=current_time)
 
@@ -375,14 +421,15 @@ def validate_session(
     if user is None:
         return None
 
-    repositories.touch_admin_session(db, admin_session, seen_at=current_time)
-    db.commit()
+    if (current_time - admin_session.last_seen_at) > SESSION_TOUCH_INTERVAL:
+        repositories.touch_admin_session(db, admin_session, seen_at=current_time)
+        db.commit()
     return AuthenticatedAdmin(user=user, session=admin_session)
 
 
 def verify_csrf_token(admin_session: AdminSession, provided_token: str | None) -> bool:
     """Verify the X-CSRF-Token header against the session's stored token in constant time."""
-    if not provided_token:
+    if provided_token is None or not provided_token:
         return False
     return constant_time_equals(admin_session.csrf_token, provided_token)
 

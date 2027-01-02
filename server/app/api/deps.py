@@ -11,7 +11,7 @@ from app.core.config import Settings
 from app.services import auth_service
 from app.services.auth_service import AuthenticatedAdmin, LoginRateLimiter
 
-STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 CSRF_HEADER_NAME = "X-CSRF-Token"
 
 
@@ -71,8 +71,8 @@ def require_csrf(
     request: Request,
     admin: Annotated[AuthenticatedAdmin, Depends(require_admin)],
 ) -> None:
-    """Enforce synchronizer CSRF tokens on all state-changing dashboard requests."""
-    if request.method not in STATE_CHANGING_METHODS:
+    """Enforce synchronizer CSRF tokens on every method except GET, HEAD, and OPTIONS."""
+    if request.method.upper() in SAFE_METHODS:
         return
     provided = request.headers.get(CSRF_HEADER_NAME)
     if not auth_service.verify_csrf_token(admin.session, provided):

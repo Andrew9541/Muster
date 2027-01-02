@@ -7,7 +7,7 @@ so callers (services) control transaction boundaries.
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app.db.models import AdminSession, AuditLog, User
@@ -57,6 +57,17 @@ def update_user_login_metadata(
     db.flush()
 
 
+def update_user_password(
+    db: Session,
+    user: User,
+    *,
+    password_hash: str,
+) -> None:
+    """Replace a user's stored password hash."""
+    user.password_hash = password_hash
+    db.flush()
+
+
 def create_admin_session(
     db: Session,
     *,
@@ -96,6 +107,22 @@ def revoke_admin_session(db: Session, admin_session: AdminSession, *, revoked_at
     """Mark an admin session as revoked."""
     admin_session.revoked_at = revoked_at
     db.flush()
+
+
+def revoke_all_user_sessions(
+    db: Session,
+    *,
+    user_id: int,
+    revoked_at: datetime,
+) -> int:
+    """Revoke all active sessions belonging to user_id and return how many were revoked."""
+    stmt = (
+        update(AdminSession)
+        .where(AdminSession.user_id == user_id, AdminSession.revoked_at.is_(None))
+        .values(revoked_at=revoked_at)
+    )
+    result = db.execute(stmt)
+    return int(result.rowcount or 0)
 
 
 def delete_expired_sessions(db: Session, *, now: datetime) -> int:

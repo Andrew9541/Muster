@@ -1,7 +1,12 @@
 """Security-first tests for admin authentication, sessions, CSRF, rate limiting, and CLI."""
 
 import logging
+import sys
+import threading
+import time
+import types
 from collections.abc import Generator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -10,12 +15,14 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from argon2 import PasswordHasher
+from fastapi import Depends
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy import Engine, select
+from starlette.requests import Request
 
-from app.api.deps import require_admin, require_csrf
+from app.api.deps import get_client_ip, require_admin, require_csrf
 from app.cli import main as cli_main
 from app.core import security
 from app.core.config import Settings
@@ -265,6 +272,16 @@ def test_security_and_cache_control_headers(
         assert logout.status_code == 204
         assert logout.headers["cache-control"] == "no-store"
 
+        # Non-auth /api/* paths (including 404 responses) also set Cache-Control: no-store.
+        missing_api = client.get("/api/does-not-exist")
+        assert missing_api.status_code == 404
+        assert missing_api.headers["cache-control"] == "no-store"
+
+        # Validation error responses under /api/* also carry no-store.
+        bad_payload = client.post("/api/auth/login", json={"username": "admin"})
+        assert bad_payload.status_code == 422
+        assert bad_payload.headers["cache-control"] == "no-store"
+
 
 def test_unauthenticated_requests_rejected(
     db_url: str,
@@ -426,6 +443,98 @@ def test_csrf_protection_and_cross_session_rejection(
         assert client_b.get("/api/auth/me").status_code == 200
 
 
+def test_csrf_enforced_for_unusual_method_and_none_token(
+    db_url: str,
+    engine: Engine,
+    wall_clock: FakeWallClock,
+    mono_clock: FakeMonotonicClock,
+) -> None:
+    """Any method except GET, HEAD, OPTIONS requires CSRF; verify_csrf_token rejects None."""
+    _seed_admin(engine, now=wall_clock())
+    app = create_app(
+        _make_settings(db_url, cookie_secure=False),
+        clock=wall_clock,
+        monotonic_clock=mono_clock,
+    )
+
+    @app.api_route(
+        "/api/test-unusual",
+        methods=["PROPFIND"],
+        dependencies=[Depends(require_admin), Depends(require_csrf)],
+    )
+    def unusual_endpoint() -> dict[str, bool]:
+        return {"ok": True}
+
+    with TestClient(app) as client:
+        login_resp = _login(client)
+        assert login_resp.status_code == 200
+        csrf = login_resp.json()["csrf_token"]
+
+        assert client.request("PROPFIND", "/api/test-unusual").status_code == 403
+        assert (
+            client.request(
+                "PROPFIND",
+                "/api/test-unusual",
+                headers={"X-CSRF-Token": "wrong"},
+            ).status_code
+            == 403
+        )
+        ok = client.request(
+            "PROPFIND",
+            "/api/test-unusual",
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert ok.status_code == 200
+        assert ok.json() == {"ok": True}
+
+    session_factory = create_session_factory(engine)
+    with session_factory() as db:
+        session_row = db.scalars(select(AdminSession)).first()
+        assert session_row is not None
+        assert auth_service.verify_csrf_token(session_row, None) is False
+        assert auth_service.verify_csrf_token(session_row, "") is False
+        assert auth_service.verify_csrf_token(session_row, csrf) is True
+
+
+def test_validate_session_touches_last_seen_only_after_60_seconds(
+    db_url: str,
+    engine: Engine,
+    wall_clock: FakeWallClock,
+    mono_clock: FakeMonotonicClock,
+) -> None:
+    """validate_session only updates last_seen_at when strictly more than 60 seconds old."""
+    _seed_admin(engine, now=wall_clock())
+    app = create_app(
+        _make_settings(db_url, cookie_secure=False),
+        clock=wall_clock,
+        monotonic_clock=mono_clock,
+    )
+    session_factory = create_session_factory(engine)
+    start_time = wall_clock()
+
+    with TestClient(app) as client:
+        assert _login(client).status_code == 200
+
+        wall_clock.advance(seconds=59)
+        assert client.get("/api/auth/me").status_code == 200
+        with session_factory() as db:
+            row = db.scalars(select(AdminSession)).one()
+            assert row.last_seen_at == start_time
+
+        wall_clock.advance(seconds=1)  # Exactly 60 seconds old.
+        assert client.get("/api/auth/me").status_code == 200
+        with session_factory() as db:
+            row = db.scalars(select(AdminSession)).one()
+            assert row.last_seen_at == start_time
+
+        wall_clock.advance(seconds=1)  # 61 seconds old: now updates.
+        expected_seen = wall_clock()
+        assert client.get("/api/auth/me").status_code == 200
+        with session_factory() as db:
+            row = db.scalars(select(AdminSession)).one()
+            assert row.last_seen_at == expected_seen
+
+
 def test_session_expiry_boundary_and_cleanup_on_login(
     db_url: str,
     engine: Engine,
@@ -521,18 +630,27 @@ def test_password_length_bound_and_strict_login_schema(
         monotonic_clock=mono_clock,
     )
     with TestClient(app) as client:
-        too_long = _login(client, password="x" * 129)
+        long_secret = "x" * 129
+        too_long = _login(client, password=long_secret)
         assert too_long.status_code == 422
+        assert long_secret not in too_long.text
+        for err in too_long.json()["detail"]:
+            assert "input" not in err
 
+        extra_secret = "secret-extra-field-value"
         extra_field = client.post(
             "/api/auth/login",
             json={
                 "username": ADMIN_USERNAME,
                 "password": ADMIN_PASSWORD,
-                "remember_me": True,
+                "remember_me": extra_secret,
             },
         )
         assert extra_field.status_code == 422
+        assert ADMIN_PASSWORD not in extra_field.text
+        assert extra_secret not in extra_field.text
+        for err in extra_field.json()["detail"]:
+            assert "input" not in err
 
 
 def test_per_ip_rate_limit_ignores_xff_and_checks_before_hashing(
@@ -642,6 +760,145 @@ def test_global_rate_limit_across_multiple_ips(
     mono_clock.advance(600)
     with TestClient(app, client=("198.51.100.3", 50003)) as client_z:
         assert _login(client_z, password=ADMIN_PASSWORD).status_code == 200
+
+
+def test_concurrent_bad_logins_respect_limit_atomically(
+    db_url: str,
+    engine: Engine,
+    wall_clock: FakeWallClock,
+    mono_clock: FakeMonotonicClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parallel bad logins reserve slots under the lock so only `limit` reach verify_password."""
+    _seed_admin(engine, now=wall_clock())
+    counter_lock = threading.Lock()
+    verify_calls = 0
+    real_verify = security.verify_password
+
+    def slow_spy_verify(password_hash: str, password: str) -> bool:
+        nonlocal verify_calls
+        with counter_lock:
+            verify_calls += 1
+        # Delay so non-atomic check-then-record limiters let every thread slip past check().
+        time.sleep(0.05)
+        return real_verify(password_hash, password)
+
+    monkeypatch.setattr(auth_service, "verify_password", slow_spy_verify)
+
+    max_attempts = 5
+    num_threads = 15
+    app = create_app(
+        _make_settings(db_url, cookie_secure=False, login_rate_limit_max_attempts=max_attempts),
+        clock=wall_clock,
+        monotonic_clock=mono_clock,
+    )
+    barrier = threading.Barrier(num_threads)
+
+    with TestClient(app, client=("192.0.2.50", 50000)):
+        # Keep one lifespan open so workers share app.state.engine without disposing it mid-test.
+        def worker() -> int:
+            worker_client = TestClient(app, client=("192.0.2.50", 50000))
+            barrier.wait(timeout=10)
+            return _login(worker_client, password="wrong-password").status_code
+
+        with ThreadPoolExecutor(max_workers=num_threads) as pool:
+            statuses = list(pool.map(lambda _: worker(), range(num_threads)))
+
+    assert statuses.count(401) == max_attempts
+    assert statuses.count(429) == num_threads - max_attempts
+    assert verify_calls == max_attempts
+
+    session_factory = create_session_factory(engine)
+    with session_factory() as db:
+        rate_rows = db.scalars(
+            select(AuditLog).where(AuditLog.action == "auth.login.rate_limited")
+        ).all()
+        assert len(rate_rows) == 1
+
+
+def test_rate_limiter_refunds_only_own_global_reservation_on_success(
+    mono_clock: FakeMonotonicClock,
+) -> None:
+    """Successful logins refund their own global reservation without clearing other failures."""
+    limiter = auth_service.LoginRateLimiter(
+        max_attempts=5,
+        window_seconds=300,
+        global_max_attempts=3,
+        global_window_seconds=900,
+        clock=mono_clock,
+    )
+
+    # 2 real failures from distinct IPs leave 1 slot in the global window.
+    assert limiter.check("192.0.2.1").allowed is True
+    mono_clock.advance(1)
+    assert limiter.check("192.0.2.2").allowed is True
+    mono_clock.advance(1)
+
+    # Repeated valid logins reserve then refund their own slot without exhausting the cap.
+    for _ in range(5):
+        decision = limiter.check("192.0.2.3")
+        assert decision.allowed is True
+        limiter.record_success("192.0.2.3", reserved_at=decision.reserved_at)
+        mono_clock.advance(1)
+
+    # The 2 earlier failures are still counted, so 1 more failure fills the global cap.
+    assert limiter.check("192.0.2.4").allowed is True
+    blocked = limiter.check("192.0.2.5")
+    assert blocked.allowed is False
+    assert blocked.scope == "global"
+
+
+def test_failed_login_commits_audit_before_raising(
+    db_url: str,
+    engine: Engine,
+    wall_clock: FakeWallClock,
+    mono_clock: FakeMonotonicClock,
+) -> None:
+    """_record_failed_login commits the audit entry before InvalidCredentialsError is raised."""
+    _seed_admin(engine, now=wall_clock())
+    session_factory = create_session_factory(engine)
+    settings = _make_settings(db_url, cookie_secure=False)
+    limiter = auth_service.LoginRateLimiter(clock=mono_clock)
+
+    for username in ("missing-user", ADMIN_USERNAME):
+        with session_factory() as db:
+            with pytest.raises(auth_service.InvalidCredentialsError):
+                auth_service.authenticate_admin(
+                    db,
+                    username=username,
+                    password="wrong-password",
+                    client_ip="192.0.2.77",
+                    settings=settings,
+                    rate_limiter=limiter,
+                    now=wall_clock(),
+                )
+            # Check from a separate session before the request session closes.
+            with session_factory() as reader_db:
+                rows = reader_db.scalars(
+                    select(AuditLog).where(AuditLog.action == "auth.login.failed")
+                ).all()
+            expected = 1 if username == "missing-user" else 2
+            assert len(rows) == expected
+
+
+def test_missing_client_maps_to_unknown_ip_key() -> None:
+    """get_client_ip returns 'unknown' when request.client is None or has an empty host."""
+    missing_scope: dict[str, Any] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/auth/login",
+        "headers": [],
+        "client": None,
+    }
+    empty_host_scope: dict[str, Any] = {
+        "type": "http",
+        "method": "POST",
+        "path": "/api/auth/login",
+        "headers": [],
+        "client": ("", 0),
+    }
+    assert get_client_ip(Request(missing_scope)) == "unknown"
+    assert get_client_ip(Request(empty_host_scope)) == "unknown"
 
 
 def test_audit_log_omits_username_on_failure_and_never_logs_secrets(
@@ -777,3 +1034,199 @@ def test_cli_create_admin_interactive_and_refuses_overwrite(
         user = db.get(User, 1)
         assert user is not None
         assert user.username == "owner"
+
+
+def test_cli_reset_admin_password_updates_hash_and_revokes_sessions(
+    db_url: str,
+    engine: Engine,
+    wall_clock: FakeWallClock,
+    mono_clock: FakeMonotonicClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """reset-admin-password rejects --password, updates hash, revokes sessions, and audits."""
+    # Passing --password must fail.
+    with pytest.raises(SystemExit):
+        cli_main(["reset-admin-password", "--password", ADMIN_PASSWORD])
+
+    # Fails if admin account does not exist yet.
+    answers = iter(["new-strong-password", "new-strong-password"])
+    monkeypatch.setattr("getpass.getpass", lambda _prompt: next(answers))
+    assert cli_main(["reset-admin-password"]) != 0
+
+    _seed_admin(engine, now=wall_clock())
+    app = create_app(
+        _make_settings(db_url, cookie_secure=False),
+        clock=wall_clock,
+        monotonic_clock=mono_clock,
+    )
+    with TestClient(app) as client:
+        assert _login(client, password=ADMIN_PASSWORD).status_code == 200
+        old_cookie = client.cookies.get("muster_session")
+        assert old_cookie is not None
+
+        # Mismatched passwords fail.
+        answers = iter(["new-strong-password", "different-password"])
+        monkeypatch.setattr("getpass.getpass", lambda _prompt: next(answers))
+        assert cli_main(["reset-admin-password"]) != 0
+
+        # Valid reset updates password and revokes the existing session.
+        new_password = "brand-new-strong-password"
+        answers = iter([new_password, new_password])
+        monkeypatch.setattr("getpass.getpass", lambda _prompt: next(answers))
+        assert cli_main(["reset-admin-password"]) == 0
+
+        client.cookies.set("muster_session", old_cookie)
+        assert client.get("/api/auth/me").status_code == 401
+        assert _login(client, password=ADMIN_PASSWORD).status_code == 401
+        assert _login(client, password=new_password).status_code == 200
+
+    session_factory = create_session_factory(engine)
+    with session_factory() as db:
+        user = db.get(User, 1)
+        assert user is not None
+        assert security.verify_password(user.password_hash, new_password)
+        audit = db.scalars(
+            select(AuditLog).where(AuditLog.action == "auth.admin.password_reset")
+        ).all()
+        assert len(audit) == 1
+        assert audit[0].details == {"revoked_sessions": 1}
+
+
+def test_cli_serve_invokes_uvicorn_and_warns_non_loopback(
+    db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """serve runs uvicorn with validated Settings and warns when binding beyond loopback."""
+    recorded: dict[str, Any] = {}
+    fake_uvicorn = types.ModuleType("uvicorn")
+
+    def fake_run(app: Any, **kwargs: Any) -> None:
+        recorded["app"] = app
+        recorded["kwargs"] = kwargs
+
+    fake_uvicorn.run = fake_run  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    monkeypatch.setenv("MUSTER_HOST", "0.0.0.0")
+    monkeypatch.setenv("MUSTER_PORT", "8123")
+    monkeypatch.setenv("MUSTER_COOKIE_SECURE", "true")
+    monkeypatch.setenv("MUSTER_LOG_LEVEL", "WARNING")
+
+    assert cli_main(["serve"]) == 0
+    captured = capsys.readouterr()
+    assert "WARNING" in captured.err
+    assert "0.0.0.0" in captured.err
+    assert recorded["kwargs"] == {
+        "host": "0.0.0.0",
+        "port": 8123,
+        "log_level": "warning",
+        "proxy_headers": False,
+    }
+
+
+def test_cli_serve_reports_missing_uvicorn(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """serve exits non-zero with a clear error when uvicorn is not installed."""
+    monkeypatch.setitem(sys.modules, "uvicorn", None)
+    assert cli_main(["serve"]) == 1
+    captured = capsys.readouterr()
+    assert "uvicorn" in captured.err.lower()
+
+
+def test_unhandled_exception_returns_generic_json_500_with_security_headers(
+    db_url: str,
+    wall_clock: FakeWallClock,
+    mono_clock: FakeMonotonicClock,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unhandled exceptions return generic JSON 500 with security headers and no leaked data."""
+    # Alembic's fileConfig() in the db_url fixture disables pre-imported loggers by default.
+    monkeypatch.setattr(logging.getLogger("app.main"), "disabled", False)
+
+    app = create_app(
+        _make_settings(db_url, cookie_secure=False),
+        clock=wall_clock,
+        monotonic_clock=mono_clock,
+    )
+    secret_marker = "super-secret-internal-token-value"
+    cookie_marker = "secret-cookie-value-123"
+    password_marker = "secret-password-value-456"
+
+    @app.post("/api/boom")
+    def boom_api() -> dict[str, str]:
+        raise RuntimeError(f"DB exploded with {secret_marker}")
+
+    @app.get("/non-api-boom")
+    def boom_non_api() -> dict[str, str]:
+        raise RuntimeError("boom outside api")
+
+    with (
+        caplog.at_level(logging.ERROR, logger="app.main"),
+        TestClient(app, raise_server_exceptions=False) as client,
+    ):
+        client.cookies.set("muster_session", cookie_marker)
+        resp = client.post(
+            "/api/boom",
+            json={"password": password_marker, "token": secret_marker},
+        )
+        assert resp.status_code == 500
+        assert resp.json() == {"detail": "Internal server error"}
+        assert resp.headers["x-content-type-options"] == "nosniff"
+        assert resp.headers["referrer-policy"] == "no-referrer"
+        assert resp.headers["x-frame-options"] == "DENY"
+        assert resp.headers["cache-control"] == "no-store"
+        # Neither the exception details/traceback nor request secrets appear in the response.
+        for leak in (secret_marker, cookie_marker, password_marker, "Traceback", "RuntimeError"):
+            assert leak not in resp.text
+
+        # Non-/api/* errors still get baseline security headers.
+        non_api_resp = client.get("/non-api-boom")
+        assert non_api_resp.status_code == 500
+        assert non_api_resp.json() == {"detail": "Internal server error"}
+        assert non_api_resp.headers["x-content-type-options"] == "nosniff"
+        assert non_api_resp.headers["referrer-policy"] == "no-referrer"
+        assert non_api_resp.headers["x-frame-options"] == "DENY"
+
+    # Full traceback is logged server-side, without request body/cookie secrets.
+    assert "RuntimeError" in caplog.text
+    assert secret_marker in caplog.text
+    assert password_marker not in caplog.text
+    assert cookie_marker not in caplog.text
+
+
+def test_cli_serve_refuses_unmigrated_or_stale_database(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """serve exits before starting uvicorn if the DB is not at the latest Alembic head."""
+    called = False
+    fake_uvicorn = types.ModuleType("uvicorn")
+
+    def fake_run(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal called
+        called = True
+
+    fake_uvicorn.run = fake_run  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+
+    # Case 1: completely empty (unmigrated) temp database.
+    empty_db = tmp_path / "empty.db"
+    monkeypatch.setenv("MUSTER_DATABASE_URL", f"sqlite:///{empty_db.as_posix()}")
+    assert cli_main(["serve"]) == 1
+    assert called is False
+    empty_err = capsys.readouterr().err
+    assert "uv run alembic upgrade head" in empty_err
+
+    # Case 2: database migrated only to revision 0001 (missing 0002).
+    stale_db = tmp_path / "stale.db"
+    monkeypatch.setenv("MUSTER_DATABASE_URL", f"sqlite:///{stale_db.as_posix()}")
+    command.upgrade(Config(str(ALEMBIC_INI)), "0001")
+    assert cli_main(["serve"]) == 1
+    assert called is False
+    stale_err = capsys.readouterr().err
+    assert "0001" in stale_err
+    assert "uv run alembic upgrade head" in stale_err
